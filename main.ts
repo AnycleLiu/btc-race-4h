@@ -4,10 +4,12 @@
 //   Core ($900 of the $1,000): long while the close is above EMA(60) by more
 //   than 40 bps, flat while below it by more than 40 bps (a slow trend filter
 //   with hysteresis, so it only rides a real move and sits out chop).
-//   Sleeve ($100): long while the close is above EMA(10), flat below it.
+//   Sleeve ($100): long while the close is above EMA(5), flat below it.
 //   It flips often enough to keep the trade count above the race guardrail
 //   (>= 20 trades of $100+) while staying small enough that its whipsaw
-//   cost does not eat the core's edge.
+//   cost does not eat the core's edge. A slower sleeve (EMA(10)) barely
+//   flips on smooth rally windows, leaving the entry 1-3 trades short of
+//   the guardrail exactly when its PnL would win a prize.
 //   Orders are quantized to exact $100 slices, one per bar: a buy fires when
 //   the target value exceeds the position value by >= $50, a sell when it
 //   falls short by >= $50; a position worth <= $150 is sold in full so no
@@ -33,7 +35,10 @@ const CORE = 900_000_000n; // $900 core target
 const SLEEVE = 100_000_000n; // $100 sleeve target
 const SLOW_SPAN = 60;
 const SLOW_BAND_BPS = 40; // 0.40% hysteresis band around EMA(60)
-const FAST_SPAN = 10;
+const FAST_SPAN = 5; // sleeve flips on EMA(5): fast enough to keep the trade
+// count above the 20-trade guardrail even on smooth rally windows, where a
+// slower sleeve barely flips (independent test FAIL 2); the $100 size keeps
+// its whipsaw cost small. Dev PnL stays positive on both kit windows.
 const MAX_SLIPPAGE_BPS = 10_000;
 
 /** One EMA: seeded at the first close, then e += alpha * (close - e). */
@@ -74,7 +79,7 @@ await runBars({
     // Trend filter with hysteresis: enter above EMA(60) + 40 bps, exit below -40 bps.
     if (!coreLong && close > slow.value * (1 + SLOW_BAND_BPS / 10_000)) coreLong = true;
     else if (coreLong && close < slow.value * (1 - SLOW_BAND_BPS / 10_000)) coreLong = false;
-    // Sleeve flips on the close crossing EMA(10).
+    // Sleeve flips on the close crossing EMA(5).
     if (!sleeveLong && close > fast.value) sleeveLong = true;
     else if (sleeveLong && close < fast.value) sleeveLong = false;
 
@@ -92,8 +97,12 @@ await runBars({
     }
     if (diff <= -HALF) {
       if (qty === 0n) return [];
-      // Quantity worth $100 at this close: qty = value * 10^13 / (price * 10^6).
-      const q100 = (SLICE * 10n ** 13n) / (closeRaw * 10n ** 6n);
+      // Quantity worth $100 at this close, rounded UP (ceiling): a truncated
+      // quantity is worth a few hundred micro-USDC under the $100 minimum
+      // notional and the engine rejects it (below_min_notional) unless it
+      // empties the position. Ceiling guarantees value(qty, close) >= $100.
+      // qty = ceil(value * 10^13 / (price * 10^6)).
+      const q100 = (SLICE * 10n ** 13n + closeRaw * 10n ** 6n - 1n) / (closeRaw * 10n ** 6n);
       // A position worth $150 or less is sold in full (no dust left behind).
       const sellQty = cur <= SLICE + HALF ? qty : (q100 < qty ? q100 : qty);
       if (sellQty === 0n) return [];
